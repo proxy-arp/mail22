@@ -1,152 +1,221 @@
 # mail22
 
-`mail22` is a small Python library for working with [22.do](https://22.do/) temporary mailboxes **without the 22.do API key**.
+A small, typed Python client for [22.do](https://22.do/) temporary mailboxes.
 
-It uses the same public web endpoints used by the 22.do inbox page (`/action/mailbox/*`) via `requests`.
+`mail22` uses the public web endpoints behind the 22.do inbox page (`/action/mailbox/*`) via `requests`.
+It does **not** require a 22.do API key.
 
-> Unofficial project. Not affiliated with 22.do.
+> **Unofficial project.** Not affiliated with 22.do. The underlying web endpoints may change at any time.
 
 ## Features
 
-- Create/attach a temporary mailbox (random or custom local-part/domain)
-- Obtain and refresh mailbox access tokens automatically
+- Create or attach a temporary mailbox (random or specific address)
+- Automatic mailbox token handling
 - List inbox messages
-- Wait for a message (polling helper)
-- Delete a message / delete mailbox / extend mailbox lifetime
-- Low-level SSE stream helper for new-mail events
-- No browser automation, no 22.do API key
+- Poll for incoming messages with `wait_for_message()`
+- Best-effort message content fetch from `/content/{messageId}`
+- Delete messages / delete mailbox / extend mailbox lifetime
+- Low-level SSE event stream helper
+- Typed models and simple exceptions
+- `requests`-only runtime dependency
 
-## Install
-
-From source (this repo):
+## Installation
 
 ```bash
-pip install -e .
+pip install mail22
 ```
 
-Or just copy the `mail22/` package into your project (depends on `requests`).
+From source:
+
+```bash
+git clone https://github.com/Anatoliy/mail22.git
+cd mail22
+pip install -e .
+```
 
 ## Quick start
 
 ```python
 from mail22 import Mail22Client
 
-client = Mail22Client()
+with Mail22Client() as client:
+    mailbox = client.create_mailbox()
+    print("Mailbox:", mailbox.email)
 
-# Create a random mailbox
-mailbox = client.create_mailbox()
-print("Mailbox:", mailbox.email)
+    # Use mailbox.email in a signup flow, then wait for the email:
+    message = client.wait_for_message(mailbox, timeout=120, interval=5)
+    print("From:", message.from_address)
+    print("Subject:", message.subject)
 
-# ... use mailbox.email for a signup / verification ...
-
-# Poll for a new message
-summary = client.wait_for_message(mailbox, timeout=120, interval=5)
-print("From:", summary.from_address)
-print("Subject:", summary.subject)
-print("Message ID:", summary.message_id)
-
-# Fetch the public message content page (best-effort)
-msg = client.fetch_message_content(summary)
-print(msg.content_text[:500])
+    # Best-effort: fetch the public message content page
+    full = client.fetch_message_content(message)
+    print(full.content_text)
 ```
 
-## Custom address
+## Usage
+
+### Create a random mailbox
 
 ```python
 from mail22 import Mail22Client
 
 client = Mail22Client()
+mailbox = client.create_mailbox()
 
-# Use a specific address on a known 22.do domain
-mailbox = client.create_mailbox("my-test-name@linshiyou.com")
-print(mailbox.email)
+print(mailbox.email)      # e.g. ab12cd34ef56@linshiyou.com
+print(mailbox.domain)     # linshiyou.com
+print(mailbox.time_left)  # seconds remaining
 ```
 
-Known domains at the time of writing (the site may change these):
+### Use a specific address
 
 ```python
-from mail22 import DEFAULT_DOMAINS
-print(DEFAULT_DOMAINS)
+mailbox = client.create_mailbox("my-test@linshiyou.com")
 ```
 
-## API overview
+### List messages
 
-### Client
+```python
+messages = client.list_messages(mailbox)
+for msg in messages:
+    print(msg.received_at, msg.from_address, msg.subject, msg.message_id)
+```
+
+### Wait for a message
+
+```python
+from mail22 import Mail22Client
+
+client = Mail22Client()
+mailbox = client.create_mailbox()
+
+# Optional filter
+message = client.wait_for_message(
+    mailbox,
+    timeout=120,
+    interval=5,
+    predicate=lambda m: "code" in m.subject.lower(),
+)
+
+full = client.fetch_message_content(message)
+print(full.content_text)
+```
+
+### Manage mailbox
+
+```python
+# Extend mailbox lifetime (returns seconds left)
+seconds_left = client.delay_mailbox(mailbox)
+
+# Switch to a new random mailbox
+new_mailbox = client.change_mailbox(mailbox)
+
+# Delete a message
+client.delete_message(mailbox, message.message_id)
+```
+
+### Low-level SSE stream
+
+22.do exposes an SSE endpoint for new-mail notifications. `stream_events()` yields raw events:
+
+```python
+for event in client.stream_events(mailbox):
+    print(event["event"], event["data"])
+```
+
+The server may close the connection periodically; reconnect if needed.
+
+## API
+
+### `Mail22Client`
 
 ```python
 Mail22Client(
     base_url="https://22.do",
     timeout=20.0,
-    uuid=None,        # stable device id; random if omitted
-    domains=None,     # domain list used by random_email()
+    session=None,
+    user_agent="mail22/0.1.0 (+https://github.com/Anatoliy/mail22)",
+    uuid=None,
+    domains=None,
 )
 ```
 
-### Mailbox methods
+Methods:
 
-- `random_email(domain=None, local_part=None) -> str`
-- `create_mailbox(email=None, domain=None) -> Mailbox`
-- `get_account(email) -> Mailbox`
-- `apply_token(email) -> dict`
-- `ensure_token(mailbox) -> Mailbox`
-- `change_mailbox(mailbox) -> Mailbox` (switch to a new random mailbox)
-- `delay_mailbox(mailbox) -> int` (extend lifetime, returns seconds left)
-- `delete_mailbox(mailbox, language="en-US") -> dict`
+| Method | Description |
+|---|---|
+| `random_email(domain=None, local_part=None)` | Generate a random address |
+| `create_mailbox(email=None, domain=None)` | Resolve address and obtain token |
+| `get_account(email)` | Resolve mailbox metadata |
+| `apply_token(email)` | Request mailbox JWT token |
+| `ensure_token(mailbox)` | Refresh token when missing/expired |
+| `list_messages(mailbox, since=0)` | List inbox messages |
+| `wait_for_message(mailbox, timeout=120, interval=5, since=0, predicate=None)` | Poll until a matching message arrives |
+| `get_message(message_or_id, mailbox=None)` | Normalize/resolve a message |
+| `fetch_message_content(message_or_id)` | Fetch `/content/{messageId}` (best-effort) |
+| `delete_message(mailbox, message_or_id)` | Delete a message |
+| `change_mailbox(mailbox)` | Get a new random mailbox |
+| `delay_mailbox(mailbox)` | Extend mailbox lifetime |
+| `delete_mailbox(mailbox)` | Delete mailbox |
+| `stream_events(mailbox)` | Yield raw SSE events |
 
-### Message methods
+### Models
 
-- `list_messages(mailbox, since=0) -> list[MessageSummary]`
-- `wait_for_message(mailbox, timeout=120, interval=5, since=0, predicate=None) -> MessageSummary`
-- `get_message(message_or_id, mailbox=None) -> Message`
-- `fetch_message_content(message_or_id) -> Message` (fetches `/content/{messageId}`)
-- `delete_message(mailbox, message_or_id) -> dict`
-- `stream_events(mailbox) -> Iterator[dict]` (SSE; yields `{"event": ..., "data": ...}`)
+#### `Mailbox`
 
-## Models
+- `email`, `account`, `domain`, `type`, `time_left`
+- `token`, `token_expires_at`, `token_expiry`
+- `token_is_valid()`
 
-### `Mailbox`
+#### `MessageSummary`
 
-Fields: `email`, `account`, `domain`, `type`, `time_left`, `token`, `token_expires_at`.
+- `message_id` (`id` alias), `subject`, `from_address`, `to`, `time`, `expire_time`
+- `received_at`, `expires_at` (UTC datetimes)
+- `raw` (original API payload)
 
-### `MessageSummary`
+#### `Message`
 
-Returned by `list_messages()` / `wait_for_message()`.
+- `summary`
+- `content_html`, `content_text`, `content_url` (populated by `fetch_message_content()`)
 
-Fields: `message_id`, `subject`, `from_address`, `to`, `time`, `expire_time`.
+### Exceptions
 
-Properties: `id`, `received_at` (UTC datetime), `expires_at`.
-
-### `Message`
-
-Wraps a `MessageSummary` and may include fetched content:
-
-- `content_html`
-- `content_text` (simple HTML-to-text extraction)
-- `content_url`
+- `Mail22Error` - base exception
+- `APIError` - unexpected/error API response (`status_code`, `payload`)
+- `AuthenticationError` - token could not be obtained/used
+- `NotFoundError` - resource not found
+- `TimeoutError` - `wait_for_message()` timed out
 
 ## How it works
 
-The 22.do web UI uses these endpoints:
+The client uses endpoints observed from the 22.do web UI:
 
 | Endpoint | Purpose | Auth |
 |---|---|---|
-| `POST /action/mailbox/account` | Resolve mailbox info | no |
-| `POST /action/mailbox/applyToken` | Get mailbox JWT token | no (needs `uuid`) |
-| `POST /action/mailbox/message` | List messages | `Authorization: Bearer <token>` |
-| `POST /action/mailbox/change` | Get a new random mailbox | no |
-| `POST /action/mailbox/delay` | Extend mailbox lifetime | no |
-| `POST /action/mailbox/deleteMessage` | Delete message | `Authorization: Bearer <token>` |
-| `GET /action/mailbox/stream` | New mail SSE stream | token query param |
+| `POST /action/mailbox/account` | Resolve mailbox info | none |
+| `POST /action/mailbox/applyToken` | Issue mailbox JWT | none (`uuid` payload) |
+| `POST /action/mailbox/message` | List messages | `Bearer` token |
+| `POST /action/mailbox/change` | New random mailbox | none |
+| `POST /action/mailbox/delay` | Extend lifetime | none |
+| `POST /action/mailbox/deleteMessage` | Delete message | `Bearer` token |
+| `GET /action/mailbox/stream` | New-mail SSE stream | token query param |
 
-The library handles the token flow automatically.
+## Notes
 
-## Notes / limitations
+- This library is unofficial and may break if 22.do changes its web endpoints.
+- The inbox list endpoint provides metadata. Full content fetching depends on 22.do's public content page behavior.
+- Poll responsibly; avoid tight loops.
+- For official/commercial API access, see [22.do API docs](https://22.do/document).
 
-- This is an **unofficial** client based on observed web endpoints; 22.do may change them at any time.
-- Message listing returns metadata (subject/from/time/id). Full message body fetching uses the public content page and may be limited depending on 22.do behavior.
-- Be respectful: do not hammer the service with tight polling loops.
-- For production/commercial use, consider the official 22.do API documented at https://22.do/document.
+## Development
+
+```bash
+python -m venv .venv
+source .venv/bin/activate
+pip install -e .[dev]
+pytest
+```
 
 ## License
 
-MIT
+[MIT](LICENSE)

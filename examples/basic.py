@@ -1,6 +1,7 @@
 """Basic usage example for mail22.
 
 Run:
+    pip install -e .
     python examples/basic.py
 """
 
@@ -8,37 +9,28 @@ from mail22 import Mail22Client
 
 
 def main() -> None:
-    client = Mail22Client()
+    with Mail22Client() as client:
+        mailbox = client.create_mailbox()
+        print("Mailbox:", mailbox.email)
+        print("Time left:", mailbox.time_left, "seconds")
+        print()
+        print("Send an email to this address and wait...")
 
-    # Create a random mailbox
-    mailbox = client.create_mailbox()
-    print("Created mailbox:")
-    print("  email:", mailbox.email)
-    print("  domain:", mailbox.domain)
-    print("  time_left:", mailbox.time_left, "seconds")
+        try:
+            message = client.wait_for_message(mailbox, timeout=120, interval=5)
+        except TimeoutError:
+            print("No message received within the timeout.")
+            return
 
-    # List messages (usually empty for a fresh mailbox)
-    messages = client.list_messages(mailbox)
-    print(f"\nInbox: {len(messages)} message(s)")
-    for msg in messages:
-        print(f"- {msg.received_at} | {msg.from_address} | {msg.subject} ({msg.message_id})")
+        print("New message:")
+        print("  From:", message.from_address)
+        print("  Subject:", message.subject)
+        print("  Time:", message.received_at)
 
-    print("\nSend an email to the address above, then wait for it...")
-    try:
-        msg = client.wait_for_message(mailbox, timeout=60, interval=5)
-    except TimeoutError:
-        print("No message received within timeout.")
-        return
-
-    print("\nNew message:")
-    print("  from:", msg.from_address)
-    print("  subject:", msg.subject)
-    print("  id:", msg.message_id)
-
-    # Fetch content page (best-effort)
-    full = client.fetch_message_content(msg)
-    print("\nContent preview:")
-    print((full.content_text or "")[:800])
+        full = client.fetch_message_content(message)
+        print()
+        print("Content preview:")
+        print((full.content_text or "")[:1000])
 
 
 if __name__ == "__main__":

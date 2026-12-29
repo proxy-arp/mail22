@@ -1,0 +1,615 @@
+"""HTTP client for 22.do temporary mailboxes.
+
+This module implements an unofficial client for the public web endpoints used by
+https://22.do/. It does **not** use the official 22.do API (which requires an
+API key).
+
+The implementation is based on observed browser traffic from the 22.do inbox
+page. Endpoints may change without notice.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import secrets
+import string
+import time
+from collections.abc import Callable, Iterator, Mapping
+from typing import Any
+
+import requests
+
+from .errors import APIError, AuthenticationError, NotFoundError
+from .errors import TimeoutError as WaitTimeoutError
+from .models import Mailbox, Message, MessageSummary
+
+DEFAULT_BASE_URL = "https://22.do"
+DEFAULT_DOMAINS: tuple[str, ...] = (
+    "linshiyou.com",
+    "colabeta.com",
+    "youxiang.dev",
+    "colaname.com",
+    "usdtbeta.com",
+    "tnbeta.com",
+    "fft.edu.do",
+)
+
+_DEFAULT_USER_AGENT = "mail22/0.1.0 (+https://github.com/Anatoliy/mail22)"
+
+
+def _random_local_part(length: int = 16) -> str:
+    if length < 1:
+        raise ValueError("length must be >= 1")
+    alphabet = string.ascii_lowercase + string.digits
+    return "".join(secrets.choice(alphabet) for _ in range(length))
+
+
+def _normalize_email(email: str) -> str:
+    value = email.strip().lower()
+    if "@" not in value:
+        raise ValueError(f"Invalid email address: {email!r}")
+    local, domain = value.rsplit("@", 1)
+    local = local.split("+", 1)[0].strip()
+    domain = domain.strip()
+    if not local or not domain or "." not in domain:
+        raise ValueError(f"Invalid email address: {email!r}")
+    return f"{local}@{domain}"
+
+
+def _maybe_json(value: str) -> Any:
+    try:
+        return json.loads(value)
+    except Exception:
+        return value
+
+
+def _html_to_text(html: str) -> str:
+    """Best-effort HTML to plain text conversion (no external dependencies)."""
+    text = re.sub(r"(?is)<(script|style|noscript).*?>.*?(</\1>)", " ", html)
+    text = re.sub(r"(?i)<br\s*/?>", "\n", text)
+    text = re.sub(
+        r"(?i)</(p|div|tr|li|ul|ol|table|h[1-6]|section|article|header|footer)>",
+        "\n",
+        text,
+    )
+    text = re.sub(r"(?i)<li\b[^>]*>", "- ", text)
+    text = re.sub(r"<[^>]+>", " ", text)
+    replacements = {
+        "&nbsp;": " ",
+        "&amp;": "&",
+        "&lt;": "<",
+        "&gt;": ">",
+        "&quot;": '"',
+        "&#39;": "'",
+        "&#039;": "'",
+    }
+    for src, dst in replacements.items():
+        text = text.replace(src, dst)
+    lines = [re.sub(r"[ \t]+", " ", line).strip() for line in text.splitlines()]
+    # collapse excessive blank lines
+    out: list[str] = []
+    blank = False
+    for line in lines:
+        if not line:
+            if not blank:
+                out.append("")
+            blank = True
+            continue
+        blank = False
+        out.append(line)
+    return "\n".join(out).strip()
+
+
+class Mail22Client:
+    """Client for 22.do temporary mailboxes.
+
+    Args:
+        base_url: 22.do base URL.
+        timeout: Default request timeout (seconds).
+        session: Optional :class:`requests.Session` to reuse.
+        user_agent: User-Agent header value.
+        uuid: Stable device identifier used by 22.do token issuance.
+            If omitted, a random 32-character hex value is generated.
+        domains: Domains used by :meth:`random_email`.
+
+    Example:
+        >>> from mail22 import Mail22Client
+        >>> client = Mail22Client()
+        >>> mailbox = client.create_mailbox()
+        >>> mailbox.email
+        '...@linshiyou.com'
+    """
+
+    def __init__(
+        self,
+        *,
+        base_url: str = DEFAULT_BASE_URL,
+        timeout: float = 20.0,
+        session: requests.Session | None = None,
+        user_agent: str = _DEFAULT_USER_AGENT,
+        uuid: str | None = None,
+        domains: list[str] | tuple[str, ...] | None = None,
+    ) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.timeout = float(timeout)
+        self.session = session or requests.Session()
+        self._owns_session = session is None
+        self.uuid = uuid or secrets.token_hex(16)
+        self.domains = tuple(domains) if domains else DEFAULT_DOMAINS
+        if not self.domains:
+            raise ValueError("domains must not be empty")
+        self.session.headers.update(
+            {
+                "User-Agent": user_agent,
+                "Accept": "application/json, text/plain, */*",
+                "Origin": self.base_url,
+                "Referer": self.base_url + "/inbox",
+            }
+        )
+
+    def __enter__(self) -> Mail22Client:
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        """Close the underlying HTTP session if owned by this client."""
+        if self._owns_session:
+            self.session.close()
+
+    # ------------------------------------------------------------------
+    # Internal HTTP helpers
+    # ------------------------------------------------------------------
+
+    def _url(self, path: str) -> str:
+        if path.startswith(("http://", "https://")):
+            return path
+        return self.base_url + (path if path.startswith("/") else "/" + path)
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        json_body: Mapping[str, Any] | None = None,
+        params: Mapping[str, Any] | None = None,
+        token: str | None = None,
+        timeout: float | None = None,
+        stream: bool = False,
+    ) -> requests.Response:
+        headers: dict[str, str] = {}
+        if json_body is not None:
+            headers["Content-Type"] = "application/json"
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        return self.session.request(
+            method,
+            self._url(path),
+            json=dict(json_body) if json_body is not None else None,
+            params=dict(params) if params is not None else None,
+            headers=headers,
+            timeout=self.timeout if timeout is None else timeout,
+            stream=stream,
+        )
+
+    def _parse_json_response(self, response: requests.Response) -> Any:
+        content_type = response.headers.get("content-type", "")
+        if "application/json" not in content_type:
+            text = response.text[:500]
+            if response.status_code == 404:
+                raise NotFoundError("Resource not found", status_code=404, payload=text)
+            raise APIError(
+                f"Unexpected response (HTTP {response.status_code}, content-type={content_type!r})",
+                status_code=response.status_code,
+                payload=text,
+            )
+
+        try:
+            data = response.json()
+        except ValueError as exc:
+            raise APIError(
+                f"Invalid JSON response (HTTP {response.status_code})",
+                status_code=response.status_code,
+                payload=response.text[:500],
+            ) from exc
+
+        if isinstance(data, dict):
+            status = data.get("status")
+            code = data.get("code")
+            has_error = status is False or (isinstance(code, int) and code >= 400)
+            if has_error:
+                message = str(
+                    data.get("msg") or data.get("message") or data.get("error") or "Request failed"
+                )
+                status_code = code if isinstance(code, int) else response.status_code
+                if status_code == 404:
+                    raise NotFoundError(message, status_code=status_code, payload=data)
+                raise APIError(message, status_code=status_code, payload=data)
+
+        if response.status_code >= 400:
+            raise APIError(
+                f"HTTP {response.status_code}",
+                status_code=response.status_code,
+                payload=data,
+            )
+        return data
+
+    def _post_json(
+        self,
+        path: str,
+        payload: Mapping[str, Any],
+        *,
+        token: str | None = None,
+    ) -> dict[str, Any]:
+        response = self._request("POST", path, json_body=payload, token=token)
+        data = self._parse_json_response(response)
+        if not isinstance(data, dict):
+            raise APIError(
+                "Expected JSON object response",
+                status_code=response.status_code,
+                payload=data,
+            )
+        return data
+
+    # ------------------------------------------------------------------
+    # Mailbox operations
+    # ------------------------------------------------------------------
+
+    def random_email(self, *, domain: str | None = None, local_part: str | None = None) -> str:
+        """Generate a random mailbox address.
+
+        Args:
+            domain: Domain to use. Defaults to a random domain from :attr:`domains`.
+            local_part: Local part to use. Defaults to a random value.
+        """
+        selected_domain = domain or secrets.choice(self.domains)
+        selected_local = local_part or _random_local_part()
+        return f"{selected_local}@{selected_domain}"
+
+    def normalize_email(self, email: str) -> str:
+        """Normalize an address for token lookups.
+
+        22.do treats mailbox identity as the local part without ``+tag``.
+        """
+        return _normalize_email(email)
+
+    def apply_token(self, email: str) -> dict[str, Any]:
+        """Request a mailbox token for ``email``.
+
+        Returns the raw API response. Most users should use
+        :meth:`create_mailbox` or :meth:`ensure_token` instead.
+        """
+        payload = {"email": email, "uuid": self.uuid}
+        try:
+            data = self._post_json("/action/mailbox/applyToken", payload)
+        except APIError as exc:
+            raise AuthenticationError(
+                f"Failed to obtain mailbox token for {email!r}: {exc}"
+            ) from exc
+        token_data = data.get("data")
+        if not isinstance(token_data, dict) or not token_data.get("token"):
+            raise AuthenticationError(f"Failed to obtain mailbox token for {email!r}")
+        return data
+
+    def ensure_token(self, mailbox: Mailbox) -> Mailbox:
+        """Ensure ``mailbox`` has a valid token, refreshing it if needed."""
+        if mailbox.token_is_valid():
+            return mailbox
+        data = self.apply_token(mailbox.email)
+        token_data = data.get("data")
+        assert isinstance(token_data, dict)  # for type checkers; validated above
+        mailbox.token = str(token_data["token"])
+        exp = token_data.get("expireTime")
+        mailbox.token_expires_at = int(exp) if isinstance(exp, (int, float)) else None
+        return mailbox
+
+    def get_account(self, email: str) -> Mailbox:
+        """Resolve mailbox information for an address.
+
+        This does not require a mailbox token.
+        """
+        data = self._post_json("/action/mailbox/account", {"email": email})
+        account = data.get("data")
+        if not isinstance(account, dict) or not account.get("email"):
+            raise APIError("Mailbox account response is missing data.email", payload=data)
+        return Mailbox.from_account_payload(account)
+
+    def create_mailbox(self, email: str | None = None, *, domain: str | None = None) -> Mailbox:
+        """Create/attach a mailbox and return an authenticated :class:`Mailbox`.
+
+        22.do mailboxes are lightweight: an address can be used as soon as it is
+        requested. This method resolves the address and obtains a token.
+
+        Args:
+            email: Full email address to use. If omitted, a random address is generated.
+            domain: Domain used when generating a random address.
+        """
+        address = _normalize_email(email) if email else self.random_email(domain=domain)
+        mailbox = self.get_account(address)
+        self.ensure_token(mailbox)
+        return mailbox
+
+    def change_mailbox(self, mailbox: Mailbox) -> Mailbox:
+        """Ask 22.do for a new random mailbox and return it.
+
+        The original ``mailbox`` object is not mutated.
+        """
+        data = self._post_json("/action/mailbox/change", {"email": mailbox.email})
+        account = data.get("data")
+        if not isinstance(account, dict) or not account.get("email"):
+            raise APIError("Mailbox change response is missing data.email", payload=data)
+        new_mailbox = Mailbox.from_account_payload(account)
+        self.ensure_token(new_mailbox)
+        return new_mailbox
+
+    def delay_mailbox(self, mailbox: Mailbox) -> int:
+        """Extend the mailbox lifetime.
+
+        Returns:
+            Remaining mailbox lifetime in seconds.
+        """
+        data = self._post_json("/action/mailbox/delay", {"email": mailbox.email})
+        payload = data.get("data")
+        time_left = payload.get("timeLeft") if isinstance(payload, dict) else None
+        if not isinstance(time_left, (int, float)):
+            raise APIError("Mailbox delay response is missing data.timeLeft", payload=data)
+        mailbox.time_left = int(time_left)
+        return mailbox.time_left
+
+    def delete_mailbox(self, mailbox: Mailbox, *, language: str = "en-US") -> dict[str, Any]:
+        """Delete a mailbox."""
+        return self._post_json(
+            "/action/mailbox/delete",
+            {"email": mailbox.email, "language": language},
+        )
+
+    # ------------------------------------------------------------------
+    # Messages
+    # ------------------------------------------------------------------
+
+    def list_messages(
+        self,
+        mailbox: Mailbox,
+        *,
+        since: int = 0,
+        ensure_auth: bool = True,
+    ) -> list[MessageSummary]:
+        """List inbox messages.
+
+        Args:
+            mailbox: Target mailbox.
+            since: Unix timestamp; only messages newer than this value are returned.
+            ensure_auth: Refresh token automatically when needed.
+        """
+        if ensure_auth:
+            self.ensure_token(mailbox)
+        if not mailbox.token:
+            raise AuthenticationError("Mailbox token is missing")
+
+        data = self._post_json(
+            "/action/mailbox/message",
+            {"email": mailbox.email, "lastime": int(since)},
+            token=mailbox.token,
+        )
+        items = data.get("data")
+        if items is None:
+            items = []
+        if not isinstance(items, list):
+            raise APIError("Unexpected message list payload", payload=data)
+
+        messages: list[MessageSummary] = []
+        for item in items:
+            if isinstance(item, dict):
+                summary = MessageSummary.from_payload(item)
+                if summary.message_id:
+                    messages.append(summary)
+        return messages
+
+    def get_message(
+        self,
+        message_or_id: MessageSummary | Message | str,
+        *,
+        mailbox: Mailbox | None = None,
+    ) -> Message:
+        """Get a :class:`Message` from an ID/summary.
+
+        When ``message_or_id`` is a string, ``mailbox`` is required and the
+        inbox is searched for the matching message.
+        """
+        if isinstance(message_or_id, Message):
+            return message_or_id
+        if isinstance(message_or_id, MessageSummary):
+            return Message(summary=message_or_id)
+        if not isinstance(message_or_id, str) or not message_or_id.strip():
+            raise TypeError("message_or_id must be a Message, MessageSummary, or non-empty string")
+        if mailbox is None:
+            raise ValueError("mailbox is required when resolving a message by id")
+
+        needle = message_or_id.strip()
+        for summary in self.list_messages(mailbox):
+            if summary.message_id == needle:
+                return Message(summary=summary)
+        raise NotFoundError(f"Message not found: {needle}", status_code=404)
+
+    def fetch_message_content(self, message: Message | MessageSummary | str) -> Message:
+        """Fetch message HTML content from 22.do's public content page.
+
+        The 22.do inbox list endpoint returns metadata. This method attempts to
+        fetch ``/content/{messageId}`` and populate ``content_html`` and a
+        best-effort ``content_text``.
+
+        Note:
+            Content availability depends on 22.do behavior. If 22.do does not
+            expose the content page for a message, this method raises
+            :class:`NotFoundError`.
+        """
+        msg = self._coerce_message(message)
+        url = self._url(f"/content/{msg.message_id}")
+        response = self.session.get(url, timeout=self.timeout, headers={"Accept": "text/html,*/*"})
+        if response.status_code == 404:
+            raise NotFoundError(
+                f"Message content not found: {msg.message_id}",
+                status_code=404,
+                payload=url,
+            )
+        if response.status_code >= 400:
+            raise APIError(
+                f"Failed to fetch message content (HTTP {response.status_code})",
+                status_code=response.status_code,
+                payload=url,
+            )
+        msg.content_url = url
+        msg.content_html = response.text
+        msg.content_text = _html_to_text(response.text)
+        return msg
+
+    def delete_message(
+        self,
+        mailbox: Mailbox,
+        message_or_id: MessageSummary | Message | str,
+    ) -> dict[str, Any]:
+        """Delete a message from the mailbox."""
+        self.ensure_token(mailbox)
+        if not mailbox.token:
+            raise AuthenticationError("Mailbox token is missing")
+        message_id = self._message_id(message_or_id)
+        return self._post_json(
+            "/action/mailbox/deleteMessage",
+            {"messageId": message_id},
+            token=mailbox.token,
+        )
+
+    def wait_for_message(
+        self,
+        mailbox: Mailbox,
+        *,
+        timeout: float = 120.0,
+        interval: float = 5.0,
+        since: int = 0,
+        predicate: Callable[[MessageSummary], bool] | None = None,
+    ) -> MessageSummary:
+        """Poll the inbox until a matching message arrives.
+
+        Args:
+            mailbox: Target mailbox.
+            timeout: Maximum number of seconds to wait.
+            interval: Poll interval in seconds.
+            since: Only consider messages newer than this Unix timestamp.
+            predicate: Optional filter; the first matching message is returned.
+
+        Raises:
+            mail22.errors.TimeoutError: If no matching message arrives in time.
+        """
+        if timeout < 0:
+            raise ValueError("timeout must be >= 0")
+        if interval <= 0:
+            raise ValueError("interval must be > 0")
+
+        deadline = time.monotonic() + timeout
+        seen: set[str] = set()
+        last_seen = int(since)
+
+        while True:
+            messages = self.list_messages(mailbox, since=last_seen)
+            # Newest-first from API; process oldest-first for predictable behavior.
+            for message in reversed(messages):
+                if not message.message_id or message.message_id in seen:
+                    continue
+                seen.add(message.message_id)
+                if message.time and message.time > last_seen:
+                    last_seen = message.time
+                if predicate is None or predicate(message):
+                    return message
+
+            if time.monotonic() >= deadline:
+                raise WaitTimeoutError(f"No matching message received within {timeout:.1f} seconds")
+            time.sleep(interval)
+
+    def stream_events(
+        self,
+        mailbox: Mailbox,
+        *,
+        ensure_auth: bool = True,
+    ) -> Iterator[dict[str, Any]]:
+        """Yield server-sent events from 22.do's mailbox stream.
+
+        This is a low-level generator. The server may close the connection
+        periodically; callers can reconnect as needed.
+
+        Yields:
+            Dictionaries with ``event`` and ``data`` keys.
+        """
+        if ensure_auth:
+            self.ensure_token(mailbox)
+        if not mailbox.token:
+            raise AuthenticationError("Mailbox token is missing")
+
+        response = self._request(
+            "GET",
+            "/action/mailbox/stream",
+            params={"email": mailbox.email, "token": mailbox.token},
+            stream=True,
+            timeout=None,
+        )
+        if response.status_code >= 400:
+            payload = response.text[:500]
+            response.close()
+            raise APIError(
+                f"Stream request failed (HTTP {response.status_code})",
+                status_code=response.status_code,
+                payload=payload,
+            )
+
+        event_name = "message"
+        data_lines: list[str] = []
+        try:
+            for raw_line in response.iter_lines(decode_unicode=True):
+                if raw_line is None:
+                    continue
+                line = raw_line.rstrip("\r")
+                if line == "":
+                    if data_lines:
+                        yield {"event": event_name, "data": _maybe_json("\n".join(data_lines))}
+                    event_name = "message"
+                    data_lines = []
+                    continue
+                if line.startswith(":"):
+                    continue
+                if line.startswith("event:"):
+                    event_name = line[len("event:") :].strip() or "message"
+                    continue
+                if line.startswith("data:"):
+                    data_lines.append(line[len("data:") :].lstrip())
+            if data_lines:
+                yield {"event": event_name, "data": _maybe_json("\n".join(data_lines))}
+        finally:
+            response.close()
+
+    # ------------------------------------------------------------------
+    # Utilities
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _message_id(message_or_id: MessageSummary | Message | str) -> str:
+        if isinstance(message_or_id, Message):
+            return message_or_id.message_id
+        if isinstance(message_or_id, MessageSummary):
+            return message_or_id.message_id
+        if isinstance(message_or_id, str) and message_or_id.strip():
+            return message_or_id.strip()
+        raise TypeError("message_or_id must be a Message, MessageSummary, or non-empty string")
+
+    @staticmethod
+    def _coerce_message(message: Message | MessageSummary | str) -> Message:
+        if isinstance(message, Message):
+            return message
+        if isinstance(message, MessageSummary):
+            return Message(summary=message)
+        if isinstance(message, str) and message.strip():
+            return Message(summary=MessageSummary(message_id=message.strip()))
+        raise TypeError("message must be a Message, MessageSummary, or non-empty string id")
+
+
+__all__ = ["Mail22Client", "DEFAULT_BASE_URL", "DEFAULT_DOMAINS"]
