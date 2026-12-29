@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mail22"
+version = "0.1.0"
+description = "Python client for 22.do temporary mailboxes (unofficial, no 22.do API key required)"
+readme = "README.md"
+requires-python = ">=3.9"
+license = {text = "MIT"}
+authors = [{name = "mail22 contributors"}]
+dependencies = [
+  "requests>=2.31.0",
+]
+keywords = ["temp-mail", "disposable-email", "22.do", "mailbox"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: OS Independent",
+]
+
+[project.urls]
+Homepage = "https://22.do/"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["mail22*"]
