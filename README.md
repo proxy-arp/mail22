@@ -21,16 +21,18 @@ It does **not** require a 22.do API key.
 
 ## Installation
 
-```bash
-pip install mail22
-```
-
 From source:
 
 ```bash
-git clone https://github.com/Anatoliy/mail22.git
+git clone <your-repo-url>
 cd mail22
 pip install -e .
+```
+
+Once published:
+
+```bash
+pip install mail22
 ```
 
 ## Quick start

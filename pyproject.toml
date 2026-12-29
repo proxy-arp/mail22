@@ -41,10 +41,9 @@ dev = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/Anatoliy/mail22"
-Repository = "https://github.com/Anatoliy/mail22"
+Homepage = "https://22.do/"
+Source = "https://github.com/Anatoliy/mail22"
 Issues = "https://github.com/Anatoliy/mail22/issues"
-"22.do" = "https://22.do/"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/mail22"]
