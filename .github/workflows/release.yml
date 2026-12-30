@@ -38,6 +38,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          gh release create v0.1.0 dist/*.whl dist/*.tar.gz \
-            --verify-tag --prerelease --title "mail22 0.1.0" \
-            --notes "First alpha release. Generate and read 22.do temporary mailboxes without an API key, including Gmail, Outlook, and Hotmail guest aliases."
+          if gh release view v0.1.0 > /dev/null 2>&1; then
+            gh release upload v0.1.0 dist/*.whl dist/*.tar.gz --clobber
+          else
+            gh release create v0.1.0 dist/*.whl dist/*.tar.gz \
+              --verify-tag --prerelease --title "mail22 0.1.0" \
+              --notes "First alpha release. Generate and read 22.do temporary mailboxes without an API key, including Gmail, Outlook, and Hotmail guest aliases."
+          fi

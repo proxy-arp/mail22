@@ -11,7 +11,7 @@ requires-python = ">=3.10"
 license = "MIT"
 license-files = ["LICENSE"]
 authors = [
-  { name = "Анатолий" },
+  { name = "Anatoliy" },
 ]
 keywords = ["temporary-email", "disposable-email", "temp-mail", "22do", "mailbox", "email"]
 classifiers = [
@@ -43,6 +43,7 @@ dev = [
 Homepage = "https://github.com/proxy-arp/mail22"
 Source = "https://github.com/proxy-arp/mail22"
 Issues = "https://github.com/proxy-arp/mail22/issues"
+"Author Website" = "https://proxy-arp.network/"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/mail22"]

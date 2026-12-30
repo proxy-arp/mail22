@@ -1,5 +1,7 @@
 # mail22
 
+Made by Anatoliy · [proxy-arp.network](https://proxy-arp.network/)
+
 A small, typed Python client for [22.do](https://22.do/) temporary mailboxes.
 
 `Mail22Client` uses `requests` to talk to the 22.do website's guest generators
