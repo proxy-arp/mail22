@@ -1,0 +1,36 @@
+name: Publish GitHub release
+
+on:
+  push:
+    tags:
+      - v0.1.0
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - name: Test and build
+        run: |
+          python -m pip install '.[dev]' build twine
+          python -m pytest
+          ruff check .
+          python -m build
+          python -m twine check --strict dist/*
+      - name: Publish GitHub prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/*.whl dist/*.tar.gz \
+            --verify-tag --prerelease --title "mail22 0.1.0" \
+            --notes "First alpha release. Generate and read 22.do temporary mailboxes without an API key, including Gmail, Outlook, and Hotmail guest aliases."
