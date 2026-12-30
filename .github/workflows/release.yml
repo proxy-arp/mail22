@@ -1,0 +1,56 @@
+name: Publish GitHub release
+
+on:
+  push:
+    tags:
+      - "v*"
+      - "!v0.1.0"
+
+concurrency: github-release-${{ github.ref }}
+
+permissions:
+  actions: write
+  contents: write
+
+jobs:
+  release:
+    if: github.repository == 'proxy-arp/mail22'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - name: Test and build
+        run: |
+          python - <<'PY'
+          import os
+          import tomllib
+
+          with open("pyproject.toml", "rb") as config:
+              version = tomllib.load(config)["project"]["version"]
+          if os.environ["GITHUB_REF_NAME"] != f"v{version}":
+              raise SystemExit("Tag does not match the package version")
+          PY
+          python -m pip install '.[dev]' build twine
+          python -m pytest
+          ruff check .
+          python -m build
+          python -m twine check --strict dist/*
+      - name: Publish on GitHub
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if ! gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            gh release create "$GITHUB_REF_NAME" dist/*.whl dist/*.tar.gz \
+              --verify-tag --generate-notes --title "mail22 $GITHUB_REF_NAME"
+          fi
+      - name: Start PyPI publication
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh workflow run publish-pypi.yml --ref main --field "tag=$GITHUB_REF_NAME"
