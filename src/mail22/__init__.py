@@ -1,7 +1,6 @@
 """mail22 - unofficial Python client for 22.do temporary mailboxes.
 
-The package uses the public web endpoints behind https://22.do/ and does not
-require a 22.do API key.
+Mail22Client uses the 22.do website's guest endpoints through requests.
 
 Basic usage::
 

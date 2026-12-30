@@ -1,9 +1,15 @@
 from __future__ import annotations
 
-import pytest
-import responses
+from types import SimpleNamespace
+from unittest.mock import Mock
 
-from mail22 import APIError, AuthenticationError, Mail22Client, NotFoundError
+import pytest
+import requests
+import responses
+from responses import matchers
+
+import mail22.client as client_module
+from mail22 import APIError, AuthenticationError, Mail22Client, Mailbox, NotFoundError
 from mail22.errors import TimeoutError as WaitTimeoutError
 
 BASE = "https://22.do"
@@ -38,19 +44,135 @@ def add_account(email: str = "test@linshiyou.com") -> None:
     )
 
 
+def add_generator(email: str, *, action: str, domain: str | None = None) -> None:
+    domain = domain or email.rsplit("@", 1)[1]
+    page = "fake-gmail-generator" if action == "gmail" else f"temporary-{domain.split('.')[0]}"
+    responses.post(
+        f"{BASE}/action/mailbox/{action}",
+        json={"status": True, "data": {"email": email}},
+        match=[
+            matchers.json_params_matcher({"domain": domain}),
+            matchers.header_matcher({"Referer": f"{BASE}/{page}"}),
+        ],
+    )
+
+
 @responses.activate
 def test_create_mailbox_random() -> None:
     add_account("abc@linshiyou.com")
     add_apply_token("abc@linshiyou.com", token="jwt-token")
 
     client = Mail22Client(domains=["linshiyou.com"], uuid="u" * 32)
-    client.random_email = lambda domain=None, local_part=None: "abc@linshiyou.com"  # type: ignore[method-assign]
+    client.random_email = Mock(return_value="abc@linshiyou.com")  # type: ignore[method-assign]
     mailbox = client.create_mailbox()
 
     assert mailbox.email == "abc@linshiyou.com"
     assert mailbox.domain == "linshiyou.com"
     assert mailbox.token == "jwt-token"
     assert mailbox.token_is_valid()
+
+
+def test_random_email_uses_configured_domain() -> None:
+    with Mail22Client(domains=["one.example"]) as client:
+        assert client.random_domain() == "one.example"
+        assert client.random_email().endswith("@one.example")
+        assert client.random_email(domain="two.example", local_part="hello") == "hello@two.example"
+        assert client.list_domains(provider="gmail") == ("gmail.com", "googlemail.com")
+        assert client.list_domains(provider="microsoft") == ("outlook.com", "hotmail.com")
+        assert client.list_domains(provider="22do") == ("one.example",)
+        with pytest.raises(ValueError, match="create_mailbox"):
+            client.random_email(domain="gmail.com")
+
+
+@responses.activate
+def test_create_mailboxes_on_one_domain() -> None:
+    addresses = ["first@linshiyou.com", "second@linshiyou.com"]
+    for address in addresses:
+        add_account(address)
+        add_apply_token(address, token=f"token-for-{address}")
+
+    with Mail22Client() as client:
+        generate = Mock(side_effect=addresses)
+        client.random_email = generate  # type: ignore[method-assign]
+        mailboxes = client.create_mailboxes(2, domain="linshiyou.com")
+
+    assert [mailbox.email for mailbox in mailboxes] == addresses
+    assert [mailbox.token for mailbox in mailboxes] == [
+        f"token-for-{address}" for address in addresses
+    ]
+    assert [call.kwargs for call in generate.call_args_list] == [
+        {"domain": "linshiyou.com"},
+        {"domain": "linshiyou.com"},
+    ]
+    assert len(responses.calls) == 4
+
+
+@pytest.mark.parametrize(
+    ("domain", "action"),
+    [
+        ("gmail.com", "gmail"),
+        ("googlemail.com", "gmail"),
+        ("outlook.com", "microsoft"),
+        ("hotmail.com", "microsoft"),
+    ],
+)
+@responses.activate
+def test_create_and_read_guest_alias(domain: str, action: str) -> None:
+    address = f"guest+tag@{domain}"
+    if domain == "hotmail.com":
+        add_generator("guest+first@outlook.com", action=action, domain=domain)
+    add_generator(address, action=action)
+    add_account(address)
+    add_apply_token(address, token="mailbox-token")
+    responses.post(
+        f"{BASE}/action/mailbox/message",
+        json={"status": True, "data": []},
+        match=[
+            matchers.json_params_matcher({"email": address, "lastime": 0}),
+            matchers.header_matcher({"Authorization": "Bearer mailbox-token"}),
+        ],
+    )
+    with Mail22Client() as client:
+        mailbox = client.create_mailbox(domain=domain)
+        assert mailbox.email == address
+        assert client.list_messages(mailbox) == []
+    assert "Authorization" not in responses.calls[0].request.headers
+
+
+@responses.activate
+def test_create_gmail_provider_uses_gmail_com() -> None:
+    address = "guest+tag@gmail.com"
+    add_generator("guest+first@googlemail.com", action="gmail", domain="gmail.com")
+    add_generator(address, action="gmail")
+    add_account(address)
+    add_apply_token(address)
+    with Mail22Client() as client:
+        assert client.create_mailbox(provider="gmail").email == address
+        with pytest.raises(ValueError, match="not available"):
+            client.create_mailbox(domain="hotmail.com", provider="gmail")
+
+
+@responses.activate
+def test_create_mailbox_rejects_unexpected_generated_domain() -> None:
+    responses.post(
+        f"{BASE}/action/mailbox/gmail",
+        json={"status": True, "data": {"email": "guest+tag@googlemail.com"}},
+        match=[matchers.json_params_matcher({"domain": "gmail.com"})],
+    )
+    with Mail22Client() as client, pytest.raises(APIError, match="after 6 attempts"):
+        client.create_mailbox(provider="gmail")
+    assert len(responses.calls) == 6
+
+
+@pytest.mark.parametrize(
+    ("count", "error"), [(0, ValueError), (-1, ValueError), (True, TypeError), (2.5, TypeError)]
+)
+@responses.activate
+def test_create_mailboxes_rejects_invalid_count(count: int, error: type[Exception]) -> None:
+    with Mail22Client() as client, pytest.raises(error):
+        client.create_mailboxes(count)
+
+    assert not responses.calls
 
 
 @responses.activate
@@ -124,6 +246,55 @@ def test_wait_for_message_timeout() -> None:
 
     with pytest.raises(WaitTimeoutError):
         client.wait_for_message(mailbox, timeout=0, interval=0.01)
+    assert responses.calls[-1].request.url == f"{BASE}/action/mailbox/message"
+    assert len(responses.calls) == 3
+
+
+@responses.activate
+def test_wait_for_message_stops_polling_at_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = 0.0
+
+    def sleep(seconds: float) -> None:
+        nonlocal now
+        now += seconds
+
+    monkeypatch.setattr(client_module, "time", SimpleNamespace(monotonic=lambda: now, sleep=sleep))
+    inbox = responses.post(f"{BASE}/action/mailbox/message", json={"status": True, "data": []})
+    mailbox = Mailbox("test@linshiyou.com", token="tok", token_expires_at=4102444800)
+
+    with Mail22Client() as client, pytest.raises(WaitTimeoutError):
+        client.wait_for_message(mailbox, timeout=0.5, interval=5)
+
+    assert now == 0.5
+    assert inbox.call_count == 1
+
+
+@responses.activate
+def test_wait_shares_timeout_with_token_refresh(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = 0.0
+
+    def issue_token(request: requests.PreparedRequest) -> tuple[int, dict[str, str], str]:
+        nonlocal now
+        now += 0.25
+        return (
+            200,
+            {"Content-Type": "application/json"},
+            '{"status": true, "data": {"token": "tok", "expireTime": 4102444800}}',
+        )
+
+    monkeypatch.setattr(client_module, "time", SimpleNamespace(monotonic=lambda: now))
+    responses.add_callback(responses.POST, f"{BASE}/action/mailbox/applyToken", issue_token)
+    responses.post(f"{BASE}/action/mailbox/message", body=requests.exceptions.ReadTimeout())
+    mailbox = Mailbox("test@linshiyou.com")
+
+    with Mail22Client() as client:
+        send = Mock(wraps=client.session.send)
+        monkeypatch.setattr(client.session, "send", send)
+        with pytest.raises(WaitTimeoutError) as exc:
+            client.wait_for_message(mailbox, timeout=0.5)
+
+    assert isinstance(exc.value.__cause__, requests.exceptions.ReadTimeout)
+    assert [call.kwargs["timeout"] for call in send.call_args_list] == [0.5, 0.25]
 
 
 @responses.activate

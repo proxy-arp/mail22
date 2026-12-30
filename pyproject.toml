@@ -1,5 +1,5 @@
 [build-system]
-requires = ["hatchling>=1.25"]
+requires = ["hatchling>=1.27"]
 build-backend = "hatchling.build"
 
 [project]
@@ -11,13 +11,12 @@ requires-python = ">=3.10"
 license = "MIT"
 license-files = ["LICENSE"]
 authors = [
-  { name = "Anatoliy" },
+  { name = "Анатолий" },
 ]
 keywords = ["temporary-email", "disposable-email", "temp-mail", "22do", "mailbox", "email"]
 classifiers = [
   "Development Status :: 3 - Alpha",
   "Intended Audience :: Developers",
-  "License :: OSI Approved :: MIT License",
   "Operating System :: OS Independent",
   "Programming Language :: Python :: 3",
   "Programming Language :: Python :: 3 :: Only",
@@ -41,9 +40,9 @@ dev = [
 ]
 
 [project.urls]
-Homepage = "https://22.do/"
-Source = "https://github.com/Anatoliy/mail22"
-Issues = "https://github.com/Anatoliy/mail22/issues"
+Homepage = "https://github.com/proxy-arp/mail22"
+Source = "https://github.com/proxy-arp/mail22"
+Issues = "https://github.com/proxy-arp/mail22/issues"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/mail22"]

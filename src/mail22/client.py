@@ -16,7 +16,7 @@ import secrets
 import string
 import time
 from collections.abc import Callable, Iterator, Mapping
-from typing import Any
+from typing import Any, Literal
 
 import requests
 
@@ -35,7 +35,24 @@ DEFAULT_DOMAINS: tuple[str, ...] = (
     "fft.edu.do",
 )
 
-_DEFAULT_USER_AGENT = "mail22/0.1.0 (+https://github.com/Anatoliy/mail22)"
+_DEFAULT_USER_AGENT = "mail22/0.1.0 (+https://github.com/proxy-arp/mail22)"
+_GMAIL_DOMAINS = ("gmail.com", "googlemail.com")
+_MICROSOFT_DOMAINS = ("outlook.com", "hotmail.com")
+_ALIAS_GENERATION_ATTEMPTS = 6
+_PROVIDER_DOMAINS = {
+    "gmail": _GMAIL_DOMAINS,
+    "microsoft": _MICROSOFT_DOMAINS,
+    "outlook": ("outlook.com",),
+    "hotmail": ("hotmail.com",),
+}
+Provider = Literal["22do", "gmail", "microsoft", "outlook", "hotmail"]
+
+
+def _validate_mailbox_count(count: int) -> None:
+    if isinstance(count, bool) or not isinstance(count, int):
+        raise TypeError("count must be an integer")
+    if count < 1:
+        raise ValueError("count must be >= 1")
 
 
 def _random_local_part(length: int = 16) -> str:
@@ -50,9 +67,11 @@ def _normalize_email(email: str) -> str:
     if "@" not in value:
         raise ValueError(f"Invalid email address: {email!r}")
     local, domain = value.rsplit("@", 1)
-    local = local.split("+", 1)[0].strip()
+    local = local.strip()
     domain = domain.strip()
-    if not local or not domain or "." not in domain:
+    if domain not in _GMAIL_DOMAINS and domain not in _MICROSOFT_DOMAINS:
+        local = local.split("+", 1)[0]
+    if not local or "@" in local or "." not in domain or any(c.isspace() for c in local + domain):
         raise ValueError(f"Invalid email address: {email!r}")
     return f"{local}@{domain}"
 
@@ -178,12 +197,15 @@ class Mail22Client:
         token: str | None = None,
         timeout: float | None = None,
         stream: bool = False,
+        referer: str | None = None,
     ) -> requests.Response:
         headers: dict[str, str] = {}
         if json_body is not None:
             headers["Content-Type"] = "application/json"
         if token:
             headers["Authorization"] = f"Bearer {token}"
+        if referer is not None:
+            headers["Referer"] = self._url(referer)
         return self.session.request(
             method,
             self._url(path),
@@ -242,8 +264,31 @@ class Mail22Client:
         payload: Mapping[str, Any],
         *,
         token: str | None = None,
+        deadline: float | None = None,
+        referer: str | None = None,
     ) -> dict[str, Any]:
-        response = self._request("POST", path, json_body=payload, token=token)
+        request_timeout = None
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise WaitTimeoutError("Timed out waiting for a matching message")
+            if remaining <= self.timeout:
+                request_timeout = remaining
+        try:
+            response = self._request(
+                "POST",
+                path,
+                json_body=payload,
+                token=token,
+                timeout=request_timeout,
+                referer=referer,
+            )
+        except requests.exceptions.Timeout as exc:
+            if request_timeout is not None:
+                raise WaitTimeoutError("Timed out waiting for a matching message") from exc
+            raise
+        if deadline is not None and time.monotonic() >= deadline:
+            raise WaitTimeoutError("Timed out waiting for a matching message")
         data = self._parse_json_response(response)
         if not isinstance(data, dict):
             raise APIError(
@@ -257,21 +302,41 @@ class Mail22Client:
     # Mailbox operations
     # ------------------------------------------------------------------
 
+    def list_domains(self, *, provider: Provider | None = None) -> tuple[str, ...]:
+        """List configured or known guest domains, optionally for one provider."""
+        if provider is None:
+            return tuple(dict.fromkeys((*self.domains, *_GMAIL_DOMAINS, *_MICROSOFT_DOMAINS)))
+        if provider == "22do":
+            return self.domains
+        if provider not in _PROVIDER_DOMAINS:
+            raise ValueError(f"Unknown provider: {provider!r}")
+        return _PROVIDER_DOMAINS[provider]
+
+    def random_domain(self, *, provider: Provider = "22do") -> str:
+        """Pick a domain from the configured pool or a supported provider."""
+        return secrets.choice(self.list_domains(provider=provider))
+
     def random_email(self, *, domain: str | None = None, local_part: str | None = None) -> str:
         """Generate a random mailbox address.
 
         Args:
-            domain: Domain to use. Defaults to a random domain from :attr:`domains`.
+            domain: 22.do domain. Defaults to a random domain from :attr:`domains`.
             local_part: Local part to use. Defaults to a random value.
         """
-        selected_domain = domain or secrets.choice(self.domains)
+        selected_domain = domain or self.random_domain()
+        if selected_domain.strip().lower().removeprefix("@") in (
+            *_GMAIL_DOMAINS,
+            *_MICROSOFT_DOMAINS,
+        ):
+            raise ValueError("Use create_mailbox() to get a Gmail or Microsoft alias from 22.do")
         selected_local = local_part or _random_local_part()
         return f"{selected_local}@{selected_domain}"
 
     def normalize_email(self, email: str) -> str:
         """Normalize an address for token lookups.
 
-        22.do treats mailbox identity as the local part without ``+tag``.
+        Ordinary 22.do domains drop the local part's plus tag; guest Gmail and
+        Microsoft addresses keep it.
         """
         return _normalize_email(email)
 
@@ -281,9 +346,12 @@ class Mail22Client:
         Returns the raw API response. Most users should use
         :meth:`create_mailbox` or :meth:`ensure_token` instead.
         """
+        return self._apply_token(email)
+
+    def _apply_token(self, email: str, *, deadline: float | None = None) -> dict[str, Any]:
         payload = {"email": email, "uuid": self.uuid}
         try:
-            data = self._post_json("/action/mailbox/applyToken", payload)
+            data = self._post_json("/action/mailbox/applyToken", payload, deadline=deadline)
         except APIError as exc:
             raise AuthenticationError(
                 f"Failed to obtain mailbox token for {email!r}: {exc}"
@@ -295,9 +363,15 @@ class Mail22Client:
 
     def ensure_token(self, mailbox: Mailbox) -> Mailbox:
         """Ensure ``mailbox`` has a valid token, refreshing it if needed."""
+        return self._ensure_token(mailbox)
+
+    def _ensure_token(self, mailbox: Mailbox, *, deadline: float | None = None) -> Mailbox:
         if mailbox.token_is_valid():
             return mailbox
-        data = self.apply_token(mailbox.email)
+        if deadline is None:
+            data = self.apply_token(mailbox.email)
+        else:
+            data = self._apply_token(mailbox.email, deadline=deadline)
         token_data = data.get("data")
         assert isinstance(token_data, dict)  # for type checkers; validated above
         mailbox.token = str(token_data["token"])
@@ -316,20 +390,93 @@ class Mail22Client:
             raise APIError("Mailbox account response is missing data.email", payload=data)
         return Mailbox.from_account_payload(account)
 
-    def create_mailbox(self, email: str | None = None, *, domain: str | None = None) -> Mailbox:
+    def create_mailbox(
+        self,
+        email: str | None = None,
+        *,
+        domain: str | None = None,
+        provider: Provider | None = None,
+    ) -> Mailbox:
         """Create/attach a mailbox and return an authenticated :class:`Mailbox`.
 
         22.do mailboxes are lightweight: an address can be used as soon as it is
-        requested. This method resolves the address and obtains a token.
+        requested. This method uses the site's generator or opens a specified
+        address and obtains a token for its inbox.
 
         Args:
             email: Full email address to use. If omitted, a random address is generated.
             domain: Domain used when generating a random address.
+            provider: Optional provider. Gmail defaults to gmail.com; Microsoft
+                picks outlook.com or hotmail.com. Omit to use ordinary 22.do domains.
         """
-        address = _normalize_email(email) if email else self.random_email(domain=domain)
+        if email:
+            address = self.normalize_email(email)
+            self._check_provider_domain(provider, address.rsplit("@", 1)[1])
+        else:
+            if domain is None:
+                domain = "gmail.com" if provider == "gmail" else self.random_domain(
+                    provider=provider or "22do"
+                )
+            domain = domain.strip().lower().removeprefix("@")
+            if not domain or "@" in domain or any(c.isspace() for c in domain):
+                raise ValueError(f"Invalid mailbox domain: {domain!r}")
+            self._check_provider_domain(provider, domain)
+            if domain in (*_GMAIL_DOMAINS, *_MICROSOFT_DOMAINS):
+                address = self._generate_alias(domain)
+            else:
+                address = self.random_email(domain=domain)
         mailbox = self.get_account(address)
         self.ensure_token(mailbox)
         return mailbox
+
+    def _check_provider_domain(self, provider: Provider | None, domain: str) -> None:
+        if provider is not None and domain not in self.list_domains(provider=provider):
+            raise ValueError(f"Domain {domain!r} is not available for {provider!r}")
+
+    def _generate_alias(self, domain: str) -> str:
+        gmail = domain in _GMAIL_DOMAINS
+        action = "gmail" if gmail else "microsoft"
+        provider_domains = _GMAIL_DOMAINS if gmail else _MICROSOFT_DOMAINS
+        page = "/fake-gmail-generator" if gmail else f"/temporary-{domain.split('.')[0]}"
+        path = f"/action/mailbox/{action}"
+        for _ in range(_ALIAS_GENERATION_ATTEMPTS):
+            response = self._post_json(path, {"domain": domain}, referer=page)
+            data = response.get("data")
+            address = data.get("email") if isinstance(data, dict) else None
+            if not isinstance(address, str):
+                raise APIError("Mailbox generator response is missing data.email", payload=response)
+            try:
+                generated = self.normalize_email(address)
+            except ValueError as exc:
+                raise APIError(
+                    "Mailbox generator returned an invalid address", payload=response
+                ) from exc
+            generated_domain = generated.rsplit("@", 1)[1]
+            if generated_domain == domain:
+                return generated
+            if generated_domain not in provider_domains:
+                raise APIError("Mailbox generator returned a different domain", payload=response)
+        raise APIError(
+            f"22.do did not return an address on {domain} "
+            f"after {_ALIAS_GENERATION_ATTEMPTS} attempts"
+        )
+
+    def create_mailboxes(
+        self,
+        count: int,
+        *,
+        domain: str | None = None,
+        provider: Provider | None = None,
+    ) -> list[Mailbox]:
+        """Create several random mailboxes using the same client session.
+
+        Requests run in sequence and stop on the first error. Any mailboxes
+        already created remain available until they expire.
+        """
+        _validate_mailbox_count(count)
+        if provider is None:
+            return [self.create_mailbox(domain=domain) for _ in range(count)]
+        return [self.create_mailbox(domain=domain, provider=provider) for _ in range(count)]
 
     def change_mailbox(self, mailbox: Mailbox) -> Mailbox:
         """Ask 22.do for a new random mailbox and return it.
@@ -383,8 +530,21 @@ class Mail22Client:
             since: Unix timestamp; only messages newer than this value are returned.
             ensure_auth: Refresh token automatically when needed.
         """
+        return self._list_messages(mailbox, since=since, ensure_auth=ensure_auth)
+
+    def _list_messages(
+        self,
+        mailbox: Mailbox,
+        *,
+        since: int,
+        ensure_auth: bool = True,
+        deadline: float | None = None,
+    ) -> list[MessageSummary]:
         if ensure_auth:
-            self.ensure_token(mailbox)
+            if deadline is None:
+                self.ensure_token(mailbox)
+            else:
+                self._ensure_token(mailbox, deadline=deadline)
         if not mailbox.token:
             raise AuthenticationError("Mailbox token is missing")
 
@@ -392,6 +552,7 @@ class Mail22Client:
             "/action/mailbox/message",
             {"email": mailbox.email, "lastime": int(since)},
             token=mailbox.token,
+            deadline=deadline,
         )
         items = data.get("data")
         if items is None:
@@ -494,7 +655,8 @@ class Mail22Client:
 
         Args:
             mailbox: Target mailbox.
-            timeout: Maximum number of seconds to wait.
+            timeout: Wait budget in seconds. Zero checks the inbox once.
+                Requests already in progress remain subject to socket timeouts.
             interval: Poll interval in seconds.
             since: Only consider messages newer than this Unix timestamp.
             predicate: Optional filter; the first matching message is returned.
@@ -502,30 +664,38 @@ class Mail22Client:
         Raises:
             mail22.errors.TimeoutError: If no matching message arrives in time.
         """
-        if timeout < 0:
+        if not timeout >= 0:
             raise ValueError("timeout must be >= 0")
-        if interval <= 0:
+        if not interval > 0:
             raise ValueError("interval must be > 0")
 
-        deadline = time.monotonic() + timeout
+        deadline = time.monotonic() + timeout if timeout else None
         seen: set[str] = set()
         last_seen = int(since)
 
         while True:
-            messages = self.list_messages(mailbox, since=last_seen)
+            if deadline is None:
+                messages = self.list_messages(mailbox, since=last_seen)
+            else:
+                messages = self._list_messages(mailbox, since=last_seen, deadline=deadline)
             # Newest-first from API; process oldest-first for predictable behavior.
             for message in reversed(messages):
+                if deadline is not None and time.monotonic() >= deadline:
+                    break
                 if not message.message_id or message.message_id in seen:
                     continue
                 seen.add(message.message_id)
                 if message.time and message.time > last_seen:
                     last_seen = message.time
-                if predicate is None or predicate(message):
+                if (predicate is None or predicate(message)) and (
+                    deadline is None or time.monotonic() < deadline
+                ):
                     return message
 
-            if time.monotonic() >= deadline:
-                raise WaitTimeoutError(f"No matching message received within {timeout:.1f} seconds")
-            time.sleep(interval)
+            remaining = deadline - time.monotonic() if deadline is not None else 0.0
+            if remaining <= 0:
+                raise WaitTimeoutError("Timed out waiting for a matching message")
+            time.sleep(min(interval, remaining))
 
     def stream_events(
         self,
