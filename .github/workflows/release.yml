@@ -2,8 +2,14 @@ name: Publish GitHub release
 
 on:
   push:
+    branches:
+      - main
+    paths:
+      - .github/workflows/release.yml
     tags:
       - v0.1.0
+
+concurrency: github-release-v0.1.0
 
 permissions:
   contents: write
@@ -15,6 +21,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
+          ref: v0.1.0
           persist-credentials: false
       - uses: actions/setup-python@v6
         with:
@@ -31,6 +38,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          gh release create "$GITHUB_REF_NAME" dist/*.whl dist/*.tar.gz \
+          gh release create v0.1.0 dist/*.whl dist/*.tar.gz \
             --verify-tag --prerelease --title "mail22 0.1.0" \
             --notes "First alpha release. Generate and read 22.do temporary mailboxes without an API key, including Gmail, Outlook, and Hotmail guest aliases."
