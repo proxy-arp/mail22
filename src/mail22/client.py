@@ -16,7 +16,9 @@ import secrets
 import string
 import time
 from collections.abc import Callable, Iterator, Mapping
+from html.parser import HTMLParser
 from typing import Any, Literal
+from urllib.parse import urljoin, urlsplit
 
 import requests
 
@@ -118,6 +120,29 @@ def _html_to_text(html: str) -> str:
         blank = False
         out.append(line)
     return "\n".join(out).strip()
+
+
+class _MessageFrameParser(HTMLParser):
+    """Find the first 22.do message frame in a content page."""
+
+    def __init__(self, page_url: str, base_url: str) -> None:
+        super().__init__()
+        self.page_url = page_url
+        self.origin = urlsplit(base_url)[:2]
+        self.view_url: str | None = None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if self.view_url is not None or tag != "iframe":
+            return
+        src = dict(attrs).get("src")
+        if not src:
+            return
+        try:
+            url = urlsplit(urljoin(self.page_url, src))
+        except ValueError:
+            return
+        if url[:2] == self.origin and re.fullmatch(r"/view/[^/]+", url.path):
+            self.view_url = url._replace(fragment="").geturl()
 
 
 class Mail22Client:
@@ -598,33 +623,53 @@ class Mail22Client:
         """Fetch message HTML content from 22.do's public content page.
 
         The 22.do inbox list endpoint returns metadata. This method attempts to
-        fetch ``/content/{messageId}`` and populate ``content_html`` and a
-        best-effort ``content_text``.
+        fetch ``/content/{messageId}`` and load its same-origin ``/view/``
+        iframe when present. ``content_url`` identifies the page serving the
+        body, which is returned as HTML and best-effort plain text.
 
         Note:
-            Content availability depends on 22.do behavior. If 22.do does not
-            expose the content page for a message, this method raises
+            An HTTP 404 from the content page or its iframe raises
             :class:`NotFoundError`.
         """
         msg = self._coerce_message(message)
         url = self._url(f"/content/{msg.message_id}")
-        response = self.session.get(url, timeout=self.timeout, headers={"Accept": "text/html,*/*"})
+        response = self._fetch_content_page(url, msg.message_id)
+        html = response.text
+        parser = _MessageFrameParser(response.url, self.base_url)
+        parser.feed(html)
+        parser.close()
+        if parser.view_url is not None:
+            url = parser.view_url
+            html = self._fetch_content_page(url, msg.message_id, referer=response.url).text
+
+        msg.content_url = url
+        msg.content_html = html
+        msg.content_text = _html_to_text(html)
+        return msg
+
+    def _fetch_content_page(
+        self, url: str, message_id: str, *, referer: str | None = None
+    ) -> requests.Response:
+        headers = {"Accept": "text/html,*/*"}
+        if referer is not None:
+            headers["Referer"] = referer
+        # Keep frame requests at the validated URL, including when it redirects.
+        response = self.session.get(
+            url, timeout=self.timeout, headers=headers, allow_redirects=referer is None
+        )
         if response.status_code == 404:
             raise NotFoundError(
-                f"Message content not found: {msg.message_id}",
+                f"Message content not found: {message_id}",
                 status_code=404,
                 payload=url,
             )
-        if response.status_code >= 400:
+        if response.status_code >= 400 or (referer is not None and response.is_redirect):
             raise APIError(
                 f"Failed to fetch message content (HTTP {response.status_code})",
                 status_code=response.status_code,
                 payload=url,
             )
-        msg.content_url = url
-        msg.content_html = response.text
-        msg.content_text = _html_to_text(response.text)
-        return msg
+        return response
 
     def delete_message(
         self,

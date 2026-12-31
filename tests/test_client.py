@@ -360,6 +360,62 @@ def test_not_found_error() -> None:
 
 
 @responses.activate
+def test_fetch_message_content_loads_view_iframe() -> None:
+    page_url = f"{BASE}/content/abc"
+    view_url = f"{BASE}/view/body-token?x=1&y=2"
+    body = "<p>Your code is <strong>123456</strong></p>"
+    responses.get(
+        page_url,
+        body=(
+            "<h1>Message preview</h1>"
+            '<iframe src="https://example.com/view/unrelated"></iframe>'
+            "<IFRAME sandbox SRC='../view/body-token?x=1&amp;y=2'></IFRAME>"
+        ),
+        content_type="text/html",
+    )
+    responses.get(
+        view_url,
+        body=body,
+        content_type="text/html",
+        match=[matchers.header_matcher({"Referer": page_url})],
+    )
+
+    with Mail22Client() as client:
+        message = client.fetch_message_content("abc")
+
+    assert message.content_url == view_url
+    assert message.content_html == body
+    assert message.content_text == "Your code is 123456"
+
+
+@responses.activate
+def test_fetch_message_content_keeps_inline_body() -> None:
+    url = f"{BASE}/content/abc"
+    body = '<p>Inline message</p><iframe src="https://example.com/view/unrelated"></iframe>'
+    responses.get(url, body=body, content_type="text/html")
+
+    with Mail22Client() as client:
+        message = client.fetch_message_content("abc")
+
+    assert message.content_url == url
+    assert message.content_html == body
+    assert message.content_text == "Inline message"
+
+
+@responses.activate
+def test_fetch_message_content_reports_missing_view() -> None:
+    view_url = f"{BASE}/view/expired"
+    responses.get(f"{BASE}/content/abc", body='<iframe src="/view/expired"></iframe>')
+    responses.get(view_url, status=404)
+
+    with Mail22Client() as client, pytest.raises(NotFoundError) as exc:
+        client.fetch_message_content("abc")
+
+    assert exc.value.status_code == 404
+    assert exc.value.payload == view_url
+
+
+@responses.activate
 def test_api_error_for_non_json() -> None:
     responses.add(
         responses.GET,
