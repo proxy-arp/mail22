@@ -17,7 +17,8 @@ Basic usage::
 
 """
 
-from .client import DEFAULT_BASE_URL, DEFAULT_DOMAINS, Mail22Client
+from ._version import __version__
+from .client import DEFAULT_BASE_URL, Mail22Client
 from .errors import APIError, AuthenticationError, Mail22Error, NotFoundError, TimeoutError
 from .models import Mailbox, Message, MessageSummary
 
@@ -32,7 +33,5 @@ __all__ = [
     "NotFoundError",
     "TimeoutError",
     "DEFAULT_BASE_URL",
-    "DEFAULT_DOMAINS",
+    "__version__",
 ]
-
-__version__ = "0.1.0"

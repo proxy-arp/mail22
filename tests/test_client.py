@@ -106,6 +106,78 @@ def test_random_email_uses_configured_domain() -> None:
             client.random_email(domain="gmail.com")
 
 
+INBOX_PAGE = """
+<select class="form-select select-domains" name="customDomain"></select>
+<script>
+const serverDomains = ["linshiyou.com","Colabeta.com","fft.edu.do","bad domain","linshiyou.com"];
+    const reserved = ["admin","root"];
+</script>
+"""
+
+
+@responses.activate
+def test_domains_are_fetched_from_inbox_page_once() -> None:
+    page = responses.get(f"{BASE}/inbox", body=INBOX_PAGE)
+
+    with Mail22Client() as client:
+        assert client.domains == ("linshiyou.com", "colabeta.com", "fft.edu.do")
+        assert client.random_domain() in client.domains
+        assert client.list_domains(provider="22do") == client.domains
+
+    assert page.call_count == 1
+    assert responses.calls[0].request.headers["Accept"] == "text/html,*/*"
+
+
+@responses.activate
+def test_create_mailbox_uses_fetched_domains() -> None:
+    responses.get(f"{BASE}/inbox", body='<script>const serverDomains = ["only.example"];</script>')
+    add_account("abc@only.example")
+    add_apply_token("abc@only.example")
+
+    with Mail22Client() as client:
+        mailbox = client.create_mailbox()
+
+    assert mailbox.email == "abc@only.example"
+    account_request = responses.calls[1].request
+    assert account_request.body is not None
+    assert b"@only.example" in account_request.body
+
+
+@responses.activate
+def test_refresh_domains_replaces_cached_list() -> None:
+    responses.get(f"{BASE}/inbox", body='<script>const serverDomains = ["new.example"];</script>')
+
+    with Mail22Client(domains=["old.example"]) as client:
+        assert client.domains == ("old.example",)
+        assert client.refresh_domains() == ("new.example",)
+        assert client.domains == ("new.example",)
+
+
+@pytest.mark.parametrize(
+    ("body", "status", "message"),
+    [
+        ("<html></html>", 200, "does not contain a domain list"),
+        ("<script>const serverDomains = [];</script>", 200, "empty domain list"),
+        ("<script>const serverDomains = [1, 'a'];</script>", 200, "malformed domain list"),
+        ("Bad gateway", 502, "HTTP 502"),
+    ],
+)
+@responses.activate
+def test_fetch_domains_errors(body: str, status: int, message: str) -> None:
+    responses.get(f"{BASE}/inbox", body=body, status=status)
+
+    with Mail22Client() as client, pytest.raises(APIError, match=message):
+        client.fetch_domains()
+
+
+@pytest.mark.parametrize(
+    ("domains", "error"), [([], ValueError), (["bad domain"], ValueError), ("a.example", TypeError)]
+)
+def test_configured_domains_are_validated(domains: object, error: type[Exception]) -> None:
+    with pytest.raises(error):
+        Mail22Client(domains=domains)  # type: ignore[arg-type]
+
+
 @responses.activate
 def test_create_mailboxes_on_one_domain() -> None:
     addresses = ["first@linshiyou.com", "second@linshiyou.com"]

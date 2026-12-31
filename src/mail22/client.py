@@ -15,29 +15,24 @@ import re
 import secrets
 import string
 import time
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from html.parser import HTMLParser
 from typing import Any, Literal
 from urllib.parse import urljoin, urlsplit
 
 import requests
 
+from ._version import __version__
 from .errors import APIError, AuthenticationError, NotFoundError
 from .errors import TimeoutError as WaitTimeoutError
 from .models import Mailbox, Message, MessageSummary
 
 DEFAULT_BASE_URL = "https://22.do"
-DEFAULT_DOMAINS: tuple[str, ...] = (
-    "linshiyou.com",
-    "colabeta.com",
-    "youxiang.dev",
-    "colaname.com",
-    "usdtbeta.com",
-    "tnbeta.com",
-    "fft.edu.do",
-)
 
-_DEFAULT_USER_AGENT = "mail22/0.1.0 (+https://github.com/proxy-arp/mail22)"
+_DEFAULT_USER_AGENT = f"mail22/{__version__} (+https://github.com/proxy-arp/mail22)"
+# The /inbox page embeds the live domain list as ``const serverDomains = [...]``.
+_SERVER_DOMAINS_RE = re.compile(r"\bserverDomains\s*=\s*(\[[^\]]*\])")
+_DOMAIN_RE = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,62}")
 _GMAIL_DOMAINS = ("gmail.com", "googlemail.com")
 _MICROSOFT_DOMAINS = ("outlook.com", "hotmail.com")
 _ALIAS_GENERATION_ATTEMPTS = 6
@@ -76,6 +71,33 @@ def _normalize_email(email: str) -> str:
     if not local or "@" in local or "." not in domain or any(c.isspace() for c in local + domain):
         raise ValueError(f"Invalid email address: {email!r}")
     return f"{local}@{domain}"
+
+
+def _clean_domains(domains: Iterable[object]) -> tuple[str, ...]:
+    """Normalize domains, dropping invalid entries and duplicates."""
+    cleaned: list[str] = []
+    for domain in domains:
+        if not isinstance(domain, str):
+            continue
+        value = domain.strip().lower().removeprefix("@")
+        if len(value) <= 253 and _DOMAIN_RE.fullmatch(value):
+            cleaned.append(value)
+    return tuple(dict.fromkeys(cleaned))
+
+
+def _parse_server_domains(html: str) -> tuple[str, ...]:
+    """Extract the mailbox domain list embedded in the 22.do inbox page."""
+    match = _SERVER_DOMAINS_RE.search(html)
+    if match is None:
+        raise APIError("22.do inbox page does not contain a domain list", payload=html[:500])
+    try:
+        raw = json.loads(match.group(1))
+    except ValueError as exc:
+        raise APIError("22.do returned a malformed domain list", payload=match.group(1)) from exc
+    domains = _clean_domains(raw) if isinstance(raw, list) else ()
+    if not domains:
+        raise APIError("22.do returned an empty domain list", payload=match.group(1))
+    return domains
 
 
 def _maybe_json(value: str) -> Any:
@@ -156,14 +178,15 @@ class Mail22Client:
         user_agent: User-Agent header value.
         uuid: Stable device identifier used by 22.do token issuance.
             If omitted, a random 32-character hex value is generated.
-        domains: Domains used by :meth:`random_email`.
+        domains: Mailbox domains used for random addresses. If omitted, the
+            current list is fetched from 22.do on first use and cached.
 
     Example:
         >>> from mail22 import Mail22Client
         >>> client = Mail22Client()
         >>> mailbox = client.create_mailbox()
         >>> mailbox.email
-        '...@linshiyou.com'
+        'k3j9x0q2m8w1z7ab@linshiyou.com'
     """
 
     def __init__(
@@ -175,7 +198,7 @@ class Mail22Client:
         proxy: str | None = None,
         user_agent: str = _DEFAULT_USER_AGENT,
         uuid: str | None = None,
-        domains: list[str] | tuple[str, ...] | None = None,
+        domains: Iterable[str] | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.timeout = float(timeout)
@@ -183,9 +206,9 @@ class Mail22Client:
         self._owns_session = session is None
         self._proxies = {"http": proxy, "https": proxy} if proxy is not None else {}
         self.uuid = uuid or secrets.token_hex(16)
-        self.domains = tuple(domains) if domains else DEFAULT_DOMAINS
-        if not self.domains:
-            raise ValueError("domains must not be empty")
+        self._domains: tuple[str, ...] | None = None
+        if domains is not None:
+            self.domains = domains
         self.session.headers.update(
             {
                 "User-Agent": user_agent,
@@ -194,6 +217,22 @@ class Mail22Client:
                 "Referer": self.base_url + "/inbox",
             }
         )
+
+    @property
+    def domains(self) -> tuple[str, ...]:
+        """Mailbox domains for random addresses, fetched from 22.do on first access."""
+        if self._domains is None:
+            self._domains = self.fetch_domains()
+        return self._domains
+
+    @domains.setter
+    def domains(self, domains: Iterable[str]) -> None:
+        if isinstance(domains, str):
+            raise TypeError("domains must be an iterable of domain names, not a string")
+        cleaned = _clean_domains(domains)
+        if not cleaned:
+            raise ValueError("domains must contain at least one valid domain")
+        self._domains = cleaned
 
     def __enter__(self) -> Mail22Client:
         return self
@@ -226,8 +265,11 @@ class Mail22Client:
         timeout: float | None = None,
         stream: bool = False,
         referer: str | None = None,
+        accept: str | None = None,
     ) -> requests.Response:
         headers: dict[str, str] = {}
+        if accept is not None:
+            headers["Accept"] = accept
         if json_body is not None:
             headers["Content-Type"] = "application/json"
         if token:
@@ -331,8 +373,35 @@ class Mail22Client:
     # Mailbox operations
     # ------------------------------------------------------------------
 
+    def fetch_domains(self) -> tuple[str, ...]:
+        """Fetch the current mailbox domains from 22.do.
+
+        The result is not cached; use :attr:`domains` or :meth:`refresh_domains`
+        for the cached list.
+
+        Raises:
+            APIError: If the inbox page cannot be loaded or has no domain list.
+        """
+        response = self._request("GET", "/inbox", accept="text/html,*/*")
+        if response.status_code >= 400:
+            raise APIError(
+                f"Failed to load the 22.do domain list (HTTP {response.status_code})",
+                status_code=response.status_code,
+                payload=response.text[:500],
+            )
+        return _parse_server_domains(response.text)
+
+    def refresh_domains(self) -> tuple[str, ...]:
+        """Fetch the current mailbox domains from 22.do and update :attr:`domains`."""
+        self._domains = self.fetch_domains()
+        return self._domains
+
     def list_domains(self, *, provider: Provider | None = None) -> tuple[str, ...]:
-        """List configured or known guest domains, optionally for one provider."""
+        """List mailbox domains, optionally for one provider.
+
+        ``"22do"`` domains come from :attr:`domains`; Gmail and Microsoft
+        domains are fixed by those providers.
+        """
         if provider is None:
             return tuple(dict.fromkeys((*self.domains, *_GMAIL_DOMAINS, *_MICROSOFT_DOMAINS)))
         if provider == "22do":
@@ -349,7 +418,7 @@ class Mail22Client:
         """Generate a random mailbox address.
 
         Args:
-            domain: 22.do domain. Defaults to a random domain from :attr:`domains`.
+            domain: Mailbox domain. Defaults to a random one from :attr:`domains`.
             local_part: Local part to use. Defaults to a random value.
         """
         selected_domain = domain or self.random_domain()
@@ -443,8 +512,10 @@ class Mail22Client:
             self._check_provider_domain(provider, address.rsplit("@", 1)[1])
         else:
             if domain is None:
-                domain = "gmail.com" if provider == "gmail" else self.random_domain(
-                    provider=provider or "22do"
+                domain = (
+                    "gmail.com"
+                    if provider == "gmail"
+                    else self.random_domain(provider=provider or "22do")
                 )
             domain = domain.strip().lower().removeprefix("@")
             if not domain or "@" in domain or any(c.isspace() for c in domain):
@@ -835,4 +906,4 @@ class Mail22Client:
         raise TypeError("message must be a Message, MessageSummary, or non-empty string id")
 
 
-__all__ = ["Mail22Client", "DEFAULT_BASE_URL", "DEFAULT_DOMAINS"]
+__all__ = ["Mail22Client", "DEFAULT_BASE_URL"]
