@@ -19,7 +19,7 @@ issues a temporary mailbox token for reading the inbox.
 - Automatic mailbox token handling
 - List inbox messages
 - Poll for incoming messages with `wait_for_message()`
-- Best-effort message content fetch from `/content/{messageId}`
+- Message body retrieval from `/content/{messageId}`, including bodies served in `/view/` iframes
 - Delete messages / delete mailbox / extend mailbox lifetime
 - Low-level SSE event stream helper
 - Typed models and simple exceptions
@@ -201,16 +201,17 @@ with Mail22Client() as client:
 from mail22 import Mail22Client
 
 with Mail22Client() as client:
-    mailbox = client.create_mailbox(domain="gmail.com")
+    mailbox = client.create_mailbox(provider="outlook")
     print("Send a test message to", mailbox.email)
     message = client.wait_for_message(mailbox, timeout=120, interval=5)
     print(message.subject)
     print(client.fetch_message_content(message).content_text)
 ```
 
-Pass `domain="outlook.com"` or `domain="hotmail.com"` to use the Microsoft
-generator. Copy the full address returned by 22.do, including dots and any
-`+tag`. The guest generators issue temporary aliases and 22.do inbox access.
+Use `provider="gmail"` or `provider="hotmail"` for the corresponding domain.
+`provider="microsoft"` can return either an Outlook or a Hotmail alias. Copy
+the full address returned by 22.do, including dots and any `+tag`. The guest
+generators issue temporary aliases and 22.do inbox access.
 [Gmail generator](https://22.do/fake-gmail-generator) ·
 [Outlook generator](https://22.do/temporary-outlook) ·
 [Hotmail generator](https://22.do/temporary-hotmail)
@@ -269,7 +270,7 @@ Methods:
 | `list_messages(mailbox, since=0)` | List inbox messages |
 | `wait_for_message(mailbox, timeout=120, interval=5, since=0, predicate=None)` | Poll until a matching message arrives |
 | `get_message(message_or_id, mailbox=None)` | Normalize/resolve a message |
-| `fetch_message_content(message_or_id)` | Fetch `/content/{messageId}` (best-effort) |
+| `fetch_message_content(message_or_id)` | Fetch the message body, following its same-origin `/view/` iframe when present |
 | `delete_message(mailbox, message_or_id)` | Delete a message |
 | `change_mailbox(mailbox)` | Get a new random mailbox |
 | `delay_mailbox(mailbox)` | Extend mailbox lifetime |
