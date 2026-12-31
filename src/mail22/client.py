@@ -152,6 +152,7 @@ class Mail22Client:
         base_url: 22.do base URL.
         timeout: Default request timeout (seconds).
         session: Optional :class:`requests.Session` to reuse.
+        proxy: Optional HTTP, HTTPS, SOCKS5, or SOCKS5H proxy URL for requests.
         user_agent: User-Agent header value.
         uuid: Stable device identifier used by 22.do token issuance.
             If omitted, a random 32-character hex value is generated.
@@ -171,6 +172,7 @@ class Mail22Client:
         base_url: str = DEFAULT_BASE_URL,
         timeout: float = 20.0,
         session: requests.Session | None = None,
+        proxy: str | None = None,
         user_agent: str = _DEFAULT_USER_AGENT,
         uuid: str | None = None,
         domains: list[str] | tuple[str, ...] | None = None,
@@ -179,6 +181,7 @@ class Mail22Client:
         self.timeout = float(timeout)
         self.session = session or requests.Session()
         self._owns_session = session is None
+        self._proxies = {"http": proxy, "https": proxy} if proxy is not None else {}
         self.uuid = uuid or secrets.token_hex(16)
         self.domains = tuple(domains) if domains else DEFAULT_DOMAINS
         if not self.domains:
@@ -239,6 +242,7 @@ class Mail22Client:
             headers=headers,
             timeout=self.timeout if timeout is None else timeout,
             stream=stream,
+            proxies=self._proxies.copy(),
         )
 
     def _parse_json_response(self, response: requests.Response) -> Any:
@@ -655,7 +659,11 @@ class Mail22Client:
             headers["Referer"] = referer
         # Keep frame requests at the validated URL, including when it redirects.
         response = self.session.get(
-            url, timeout=self.timeout, headers=headers, allow_redirects=referer is None
+            url,
+            timeout=self.timeout,
+            headers=headers,
+            allow_redirects=referer is None,
+            proxies=self._proxies.copy(),
         )
         if response.status_code == 404:
             raise NotFoundError(

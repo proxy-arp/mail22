@@ -240,6 +240,21 @@ for event in client.stream_events(mailbox):
 
 The server may close the connection periodically; reconnect if needed.
 
+### Use a proxy
+
+```python
+from mail22 import Mail22Client
+
+with Mail22Client(proxy="socks5h://127.0.0.1:1080") as client:
+    mailbox = client.create_mailbox()
+    print(mailbox.email)
+```
+
+With `socks5h://`, the proxy resolves destination hostnames. With `socks5://`,
+the client resolves them locally. HTTP proxies use URLs such as
+`http://127.0.0.1:8080`. The explicit `proxy` takes precedence over environment
+proxy settings for API requests and message body downloads.
+
 ## API
 
 ### `Mail22Client`
@@ -249,6 +264,7 @@ Mail22Client(
     base_url="https://22.do",
     timeout=20.0,
     session=None,
+    proxy=None,
     user_agent="mail22/0.1.0 (+https://github.com/proxy-arp/mail22)",
     uuid=None,
     domains=None,

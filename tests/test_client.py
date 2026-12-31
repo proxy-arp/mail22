@@ -57,6 +57,28 @@ def add_generator(email: str, *, action: str, domain: str | None = None) -> None
     )
 
 
+@pytest.mark.parametrize("scheme", ["socks5", "socks5h", "http"])
+@responses.activate
+def test_explicit_proxy_routes_api_and_content_requests(
+    scheme: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("https_proxy", "http://environment.example:8080")
+    monkeypatch.setenv("no_proxy", "")
+    proxy = f"{scheme}://127.0.0.1:1080"
+    add_account()
+    responses.get(f"{BASE}/content/abc", body='<iframe src="/view/body-token"></iframe>')
+    responses.get(f"{BASE}/view/body-token", body="<p>Body</p>")
+
+    with requests.Session() as session, Mail22Client(session=session, proxy=proxy) as client:
+        send = Mock(wraps=session.send)
+        monkeypatch.setattr(session, "send", send)
+        client.get_account("test@linshiyou.com")
+        assert client.fetch_message_content("abc").content_text == "Body"
+
+        assert session.proxies == {}
+        assert [call.kwargs["proxies"]["https"] for call in send.call_args_list] == [proxy] * 3
+
+
 @responses.activate
 def test_create_mailbox_random() -> None:
     add_account("abc@linshiyou.com")
