@@ -46,9 +46,9 @@ class TimeoutError(Mail22Error, builtins.TimeoutError):
 
 
 __all__ = [
-    "Mail22Error",
     "APIError",
     "AuthenticationError",
+    "Mail22Error",
     "NotFoundError",
     "TimeoutError",
 ]

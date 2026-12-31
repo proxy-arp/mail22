@@ -23,15 +23,15 @@ from .errors import APIError, AuthenticationError, Mail22Error, NotFoundError, T
 from .models import Mailbox, Message, MessageSummary
 
 __all__ = [
+    "DEFAULT_BASE_URL",
+    "APIError",
+    "AuthenticationError",
     "Mail22Client",
+    "Mail22Error",
     "Mailbox",
     "Message",
     "MessageSummary",
-    "Mail22Error",
-    "APIError",
-    "AuthenticationError",
     "NotFoundError",
     "TimeoutError",
-    "DEFAULT_BASE_URL",
     "__version__",
 ]

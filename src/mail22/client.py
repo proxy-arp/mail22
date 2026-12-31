@@ -906,4 +906,4 @@ class Mail22Client:
         raise TypeError("message must be a Message, MessageSummary, or non-empty string id")
 
 
-__all__ = ["Mail22Client", "DEFAULT_BASE_URL"]
+__all__ = ["DEFAULT_BASE_URL", "Mail22Client"]

@@ -44,6 +44,7 @@ dev = [
 Homepage = "https://github.com/proxy-arp/mail22"
 Source = "https://github.com/proxy-arp/mail22"
 Issues = "https://github.com/proxy-arp/mail22/issues"
+Changelog = "https://github.com/proxy-arp/mail22/blob/main/CHANGELOG.md"
 "Author Website" = "https://proxy-arp.network/"
 
 [tool.hatch.version]
@@ -58,6 +59,7 @@ include = [
   "/tests",
   "/examples",
   "/README.md",
+  "/CHANGELOG.md",
   "/LICENSE",
   "/pyproject.toml",
 ]
@@ -70,5 +72,8 @@ addopts = "-q"
 target-version = "py310"
 line-length = 100
 
+[tool.ruff.format]
+exclude = ["*.md"]
+
 [tool.ruff.lint]
-select = ["E", "F", "I", "B", "UP"]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF"]

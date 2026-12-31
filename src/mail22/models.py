@@ -178,4 +178,4 @@ class Message:
         return self.summary.raw
 
 
-__all__ = ["Mailbox", "MessageSummary", "Message"]
+__all__ = ["Mailbox", "Message", "MessageSummary"]
