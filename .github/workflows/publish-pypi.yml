@@ -1,75 +1,97 @@
-name: Publish to PyPI
+# Releases are driven by the version in src/mail22/_version.py.
+#
+# Every push to main checks whether tag v<version> exists. If it does not, the
+# package is tested, built, published to PyPI, and a GitHub release with tag
+# v<version> is created. Pushes that do not bump the version publish nothing.
+#
+# This file name is registered as the PyPI Trusted Publisher; keep it stable.
+name: Release
 
 on:
-  release:
-    types: [published]
+  push:
+    branches: [main]
   workflow_dispatch:
-    inputs:
-      tag:
-        description: Tag of a published GitHub release (for example v0.1.0)
-        required: true
-        type: string
-
-concurrency: pypi-${{ inputs.tag || github.event.release.tag_name }}
-
-env:
-  RELEASE_TAG: ${{ inputs.tag || github.event.release.tag_name }}
 
 permissions:
   contents: read
 
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 jobs:
-  build:
+  plan:
     if: github.repository == 'proxy-arp/mail22'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      publish: ${{ steps.version.outputs.publish }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
     steps:
-      - name: Check the GitHub release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          [[ "$RELEASE_TAG" =~ ^v[0-9][0-9A-Za-z._+-]*$ ]] || {
-            echo "Expected a version tag such as v0.1.0."
-            exit 1
-          }
-          test "$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft)" = false
       - uses: actions/checkout@v6
         with:
-          ref: refs/tags/${{ env.RELEASE_TAG }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Read the package version
+        id: version
+        run: |
+          set -euo pipefail
+          version=$(sed -nE 's/^__version__ = "([^"]+)"$/\1/p' src/mail22/_version.py)
+          # Final releases (1.2.3) and pre-releases (1.2.3a1, 1.2.3b1, 1.2.3rc1) only.
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+((a|b|rc)[0-9]+)?$ ]]; then
+            echo "::error file=src/mail22/_version.py::Unsupported version '$version'; use X.Y.Z or X.Y.Z{a,b,rc}N"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          [[ "$version" =~ (a|b|rc) ]] && prerelease=true || prerelease=false
+          echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
+          if git rev-parse -q --verify "refs/tags/v$version" > /dev/null; then
+            echo "::notice::v$version is already released; bump src/mail22/_version.py to publish."
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  ci:
+    needs: plan
+    if: needs.plan.outputs.publish == 'true'
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    needs: [plan, ci]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
           persist-credentials: false
       - uses: actions/setup-python@v6
         with:
           python-version: "3.13"
-      - name: Test and build the tagged release
+      - name: Build distributions
         run: |
-          python - <<'PY'
-          import os
-          import tomllib
-
-          with open("pyproject.toml", "rb") as config:
-              version = tomllib.load(config)["project"]["version"]
-          if os.environ["RELEASE_TAG"] != f"v{version}":
-              raise SystemExit("Tag does not match the package version")
-          PY
-          python -m pip install '.[dev]' build twine
-          python -m pytest
-          ruff check .
+          set -euo pipefail
+          python -m pip install build twine
           python -m build
           python -m twine check --strict dist/*
+          test -f "dist/mail22-$VERSION-py3-none-any.whl"
+          test -f "dist/mail22-$VERSION.tar.gz"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: python-distributions
           path: dist/
           if-no-files-found: error
 
-  publish:
-    needs: build
+  pypi:
+    needs: [plan, build]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment:
       name: pypi
-      url: https://pypi.org/project/mail22/
+      url: https://pypi.org/project/mail22/${{ needs.plan.outputs.version }}/
     permissions:
       id-token: write
     steps:
@@ -78,3 +100,36 @@ jobs:
           name: python-distributions
           path: dist/
       - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          skip-existing: true
+
+  github-release:
+    needs: [plan, pypi]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: python-distributions
+          path: dist/
+      - name: Create the tag and GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          PRERELEASE: ${{ needs.plan.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          if gh release view "v$VERSION" > /dev/null 2>&1; then
+            echo "Release v$VERSION already exists."
+            exit 0
+          fi
+          flags=()
+          [[ "$PRERELEASE" == true ]] && flags+=(--prerelease)
+          gh release create "v$VERSION" dist/* \
+            --target "$GITHUB_SHA" \
+            --title "mail22 $VERSION" \
+            --generate-notes \
+            "${flags[@]}"

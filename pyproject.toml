@@ -4,10 +4,10 @@ build-backend = "hatchling.build"
 
 [project]
 name = "mail22"
-version = "0.1.0"
 description = "Unofficial Python client for 22.do temporary mailboxes"
 readme = "README.md"
 requires-python = ">=3.10"
+dynamic = ["version"]
 license = "MIT"
 license-files = ["LICENSE"]
 authors = [
@@ -24,6 +24,7 @@ classifiers = [
   "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
   "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
   "Topic :: Communications :: Email",
   "Topic :: Software Development :: Libraries :: Python Modules",
   "Typing :: Typed",
@@ -44,6 +45,9 @@ Homepage = "https://github.com/proxy-arp/mail22"
 Source = "https://github.com/proxy-arp/mail22"
 Issues = "https://github.com/proxy-arp/mail22/issues"
 "Author Website" = "https://proxy-arp.network/"
+
+[tool.hatch.version]
+path = "src/mail22/_version.py"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/mail22"]
