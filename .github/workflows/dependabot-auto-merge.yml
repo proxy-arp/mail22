@@ -1,0 +1,103 @@
+# Squash-merge Dependabot pull requests into main once every check on the
+# pull request's head commit has passed.
+#
+# Runs after each CI run, daily, and when this file changes on main, so pull
+# requests that were already green are picked up too. A pull request is merged
+# only if it is open, not a draft, targets main, is authored by Dependabot, has
+# finished lint and test checks, and has no pending or failed checks. The merge
+# is pinned to the checked head commit, so a newer push is never merged untested.
+name: Dependabot auto-merge
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+  schedule:
+    - cron: "17 6 * * *"
+  push:
+    branches: [main]
+    paths: [.github/workflows/dependabot-auto-merge.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+  checks: read
+  statuses: read
+
+concurrency:
+  group: dependabot-auto-merge
+  cancel-in-progress: false
+
+jobs:
+  dependabot-auto-merge:
+    if: >-
+      github.repository == 'proxy-arp/mail22' &&
+      (github.event_name != 'workflow_run' ||
+       (github.event.workflow_run.event == 'pull_request' &&
+        github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.actor.login == 'dependabot[bot]'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      SELF_CHECK: dependabot-auto-merge
+    steps:
+      - name: Merge green Dependabot pull requests
+        env:
+          EVENT: ${{ github.event_name }}
+          RUN_PRS: ${{ toJSON(github.event.workflow_run.pull_requests) }}
+        run: |
+          set -euo pipefail
+
+          if [[ "$EVENT" == workflow_run ]]; then
+            prs=$(jq -r '.[].number' <<< "$RUN_PRS")
+          else
+            prs=$(gh pr list --state open --base main --author 'app/dependabot' \
+              --json number --jq '.[].number')
+          fi
+          [[ -n "$prs" ]] || { echo "No Dependabot pull requests to check."; exit 0; }
+
+          merge_if_green() {
+            local number=$1 pr sha checks state
+            pr=$(gh pr view "$number" \
+              --json state,isDraft,baseRefName,author,headRefOid,title)
+            if ! jq -e '.state == "OPEN" and (.isDraft | not) and .baseRefName == "main"
+                        and .author.login == "app/dependabot"' <<< "$pr" > /dev/null; then
+              echo "#$number: not an open Dependabot pull request into main; skipping."
+              return 0
+            fi
+            sha=$(jq -r .headRefOid <<< "$pr")
+
+            checks=$(gh api --paginate "repos/$GH_REPO/commits/$sha/check-runs?per_page=100" \
+              --jq '.check_runs[] | {name, status, conclusion}' \
+              | jq -s --arg self "$SELF_CHECK" '[.[] | select(.name != $self)]')
+            if ! jq -e 'any(.name == "lint") and any(.name | startswith("test"))' \
+                <<< "$checks" > /dev/null; then
+              echo "#$number: CI has not reported lint and test checks yet; skipping."
+              return 0
+            fi
+            if ! jq -e 'all(.status == "completed"
+                        and (.conclusion | IN("success", "skipped", "neutral")))' \
+                <<< "$checks" > /dev/null; then
+              echo "#$number: some checks are pending or failed; skipping."
+              jq -r '.[] | select(.conclusion | IN("success", "skipped", "neutral") | not)
+                     | "  \(.name): \(.status) \(.conclusion)"' <<< "$checks"
+              return 0
+            fi
+            state=$(gh api "repos/$GH_REPO/commits/$sha/status" --jq '
+              if .total_count == 0 then "success" else .state end')
+            if [[ "$state" != success ]]; then
+              echo "#$number: commit status is $state; skipping."
+              return 0
+            fi
+
+            echo "#$number: all checks passed on $sha, merging: $(jq -r .title <<< "$pr")"
+            gh pr merge "$number" --squash --delete-branch --match-head-commit "$sha" \
+              || echo "::warning::Could not merge #$number (it may need a rebase)."
+          }
+
+          for number in $prs; do
+            merge_if_green "$number"
+          done
